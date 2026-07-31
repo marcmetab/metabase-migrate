@@ -1,0 +1,10 @@
+.env
+letsencrypt/
+backups/
+h2-data/
+logs/
+run/
+*.bak
+.DS_Store
+.idea/
+.vscode/

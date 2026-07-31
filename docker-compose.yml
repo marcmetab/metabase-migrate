@@ -1,0 +1,144 @@
+services:
+  # Application DB backends — enable one via Compose profile:
+  #   db-postgres | db-mysql | (none for embedded H2)
+  postgres:
+    profiles: ["db-postgres"]
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${MB_DB_USER}
+      POSTGRES_PASSWORD: ${MB_DB_PASS}
+      POSTGRES_DB: ${MB_DB_NAME}
+    ports:
+      # Published for JAR runs on the host; change MB_DB_HOST_PORT if 5433 clashes.
+      - "${MB_DB_HOST_PORT:-5433}:5432"
+    volumes:
+      - metabase-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${MB_DB_USER} -d ${MB_DB_NAME}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - metanet
+
+  mysql:
+    profiles: ["db-mysql"]
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ${MB_DB_NAME}
+      MYSQL_USER: ${MB_DB_USER}
+      MYSQL_PASSWORD: ${MB_DB_PASS}
+      MYSQL_ROOT_PASSWORD: ${MB_DB_ROOT_PASS:-${MB_DB_PASS}}
+    ports:
+      - "${MB_DB_HOST_PORT:-3307}:3306"
+    volumes:
+      - metabase-mysql-data:/var/lib/mysql
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "mysqladmin",
+          "ping",
+          "-h",
+          "127.0.0.1",
+          "-uroot",
+          "-p${MB_DB_ROOT_PASS:-${MB_DB_PASS}}",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks:
+      - metanet
+
+  # No container_name/hostname/host-port here on purpose -- that's what lets
+  # this service be scaled to N containers with `--scale metabase=N`.
+  # Traefik discovers every replica automatically via the docker provider and
+  # load-balances across whichever ones are currently healthy.
+  # H2 cannot be shared across replicas — keep REPLICAS=1 when MB_DB_TYPE=h2.
+  metabase:
+    # Pin via METABASE_VERSION in .env (e.g. v0.55.0). Default: latest.
+    image: metabase/metabase:${METABASE_VERSION:-latest}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+        required: false
+      mysql:
+        condition: service_healthy
+        required: false
+    volumes:
+      - /dev/urandom:/dev/random:ro # speeds up JVM startup entropy, per Metabase docs
+      - metabase-h2-data:/metabase-data
+    environment:
+      MB_DB_TYPE: ${MB_DB_TYPE:-h2}
+      MB_DB_FILE: ${MB_DB_FILE:-/metabase-data/metabase}
+      MB_DB_HOST: ${MB_DB_HOST:-postgres}
+      MB_DB_PORT: ${MB_DB_PORT:-5432}
+      MB_DB_DBNAME: ${MB_DB_NAME}
+      MB_DB_USER: ${MB_DB_USER}
+      MB_DB_PASS: ${MB_DB_PASS}
+      # Must be IDENTICAL across every instance, or instances won't be able
+      # to read each other's encrypted DB connection details.
+      MB_ENCRYPTION_SECRET_KEY: ${MB_ENCRYPTION_SECRET_KEY}
+      JAVA_TOOL_OPTIONS: -Xmx${MB_JAVA_HEAP_MB:-1024}m
+    healthcheck:
+      test: curl --fail -I http://localhost:3000/api/health || exit 1
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 90s
+    networks:
+      - metanet
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=metanet"
+      - "traefik.http.routers.metabase.rule=Host(`${DOMAIN}`)"
+      - "traefik.http.routers.metabase.entrypoints=websecure"
+      # Plain TLS (Traefik default cert) works locally; swap to
+      # traefik.http.routers.metabase.tls.certresolver=leresolver
+      # once DOMAIN is a real public hostname for Let's Encrypt.
+      - "traefik.http.routers.metabase.tls=true"
+      - "traefik.http.services.metabase.loadbalancer.server.port=3000"
+      # Traefik will stop sending traffic to any replica that fails this,
+      # using the same health endpoint Metabase's own docs recommend for LBs.
+      - "traefik.http.services.metabase.loadbalancer.healthcheck.path=/api/health"
+      - "traefik.http.services.metabase.loadbalancer.healthcheck.interval=10s"
+
+  # Reverse proxy + load balancer. Handles TLS termination, auto-renews
+  # Let's Encrypt certs, and load-balances across every scaled `metabase`
+  # replica with zero manual config (no upstream list to hand-maintain).
+  traefik:
+    # v3.6+ negotiates Docker API correctly (Docker 29 requires >= 1.44).
+    image: traefik:v3.6
+    restart: unless-stopped
+    command:
+      - "--providers.docker=true"
+      - "--providers.docker.exposedbydefault=false"
+      - "--entrypoints.web.address=:80"
+      - "--entrypoints.websecure.address=:443"
+      - "--entrypoints.web.http.redirections.entrypoint.to=websecure"
+      - "--entrypoints.web.http.redirections.entrypoint.scheme=https"
+      # Kept for when you point DOMAIN at a real host and re-enable certresolver.
+      - "--certificatesresolvers.leresolver.acme.tlschallenge=true"
+      - "--certificatesresolvers.leresolver.acme.email=${ACME_EMAIL}"
+      - "--certificatesresolvers.leresolver.acme.storage=/letsencrypt/acme.json"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./letsencrypt:/letsencrypt
+    networks:
+      - metanet
+
+networks:
+  metanet:
+    driver: bridge
+
+volumes:
+  metabase-db-data:
+  metabase-mysql-data:
+  metabase-h2-data:
