@@ -7,8 +7,6 @@ Upgrade or downgrade **Metabase** using either:
 
 Optionally choose the application database: **H2** (default), **Postgres**, or **MySQL**.
 
-This repo is **not** the multi-replica load-balancer stack. For Traefik + N Metabase replicas, see a separate load-balancer project.
-
 ## Requirements
 
 - Docker Engine + Compose plugin (Docker mode, and JAR mode when using postgres/mysql)
